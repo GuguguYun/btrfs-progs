@@ -160,9 +160,9 @@ out:
  * backrefs.  With many snapshots of a subvolume, every snapshot repeats that
  * walk for every block it shares, so remember the answer.
  *
- * The roots of a tree block only change when we modify the trees, so the
- * cache is not used in repair mode.  To keep the memory usage low, the cache
- * is emptied when it reaches MAX_SHARED_BLOCK_CACHE entries.
+ * The roots of a tree block don't change while we only read the filesystem,
+ * so the cache is not used in repair mode.  To keep the memory usage low, the
+ * cache is emptied when it reaches MAX_SHARED_BLOCK_CACHE entries.
  */
 struct shared_block_checker {
 	struct cache_extent cache;
@@ -232,8 +232,9 @@ static int find_shared_block_checker(u64 bytenr, u64 *checker)
 	sbc = malloc(sizeof(*sbc));
 	if (!sbc)
 		return 0;
+	/* Match by bytenr only, tree blocks may overlap on a corrupted fs */
 	sbc->cache.start = bytenr;
-	sbc->cache.size = gfs_info->nodesize;
+	sbc->cache.size = 1;
 	sbc->root = *checker;
 	if (insert_cache_extent(&shared_block_cache, &sbc->cache))
 		free(sbc);
