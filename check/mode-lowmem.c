@@ -88,8 +88,8 @@ static int calc_extent_flag(struct btrfs_root *root, struct extent_buffer *eb,
 
 	/*
 	 * Search right after the extent item, not after all the keyed
-	 * backrefs of the block, as a block shared by many snapshots has one
-	 * for each of them.
+	 * backrefs of the block, as a block shared by many snapshots can have
+	 * a lot of them.
 	 */
 	key.objectid = btrfs_header_bytenr(eb);
 	key.type = BTRFS_METADATA_ITEM_KEY;
