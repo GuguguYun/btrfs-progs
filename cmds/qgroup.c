@@ -55,6 +55,14 @@ enum btrfs_qgroup_filter_enum;
 #define BTRFS_QGROUP_NCOMPS_INCREASE (2 * BTRFS_QGROUP_COMP_MAX)
 
 /*
+ * The parent and child columns list all related qgroups and have no upper
+ * bound, e.g. a higher level qgroup holding all snapshots of a subvolume.
+ * A list longer than this does not widen the column, only the rest of its own
+ * line is shifted, otherwise all lines would be padded to its length.
+ */
+#define BTRFS_QGROUP_LIST_MAX_WIDTH	32
+
+/*
  * glue structure to represent the relations
  * between qgroups
  */
@@ -321,7 +329,7 @@ static void print_qgroup_column_add_blank(enum btrfs_qgroup_column_enum column,
 					  int len)
 {
 	len = btrfs_qgroup_columns[column].max_len - len;
-	while (len--)
+	while (len-- > 0)
 		printf(" ");
 }
 
@@ -1230,7 +1238,8 @@ static void __update_columns_max_len(struct btrfs_qgroup *bq,
 			if (!list_is_last(&list->next_qgroup, &bq->qgroups))
 				len += 1;
 		}
-		if (btrfs_qgroup_columns[column].max_len < len)
+		if (len <= BTRFS_QGROUP_LIST_MAX_WIDTH &&
+		    btrfs_qgroup_columns[column].max_len < len)
 			btrfs_qgroup_columns[column].max_len = len;
 		break;
 	case BTRFS_QGROUP_CHILD:
@@ -1242,7 +1251,8 @@ static void __update_columns_max_len(struct btrfs_qgroup *bq,
 			if (!list_is_last(&list->next_member, &bq->members))
 				len += 1;
 		}
-		if (btrfs_qgroup_columns[column].max_len < len)
+		if (len <= BTRFS_QGROUP_LIST_MAX_WIDTH &&
+		    btrfs_qgroup_columns[column].max_len < len)
 			btrfs_qgroup_columns[column].max_len = len;
 		break;
 	default:
