@@ -85,6 +85,8 @@ static u64 ftw_data_size;
 struct inode_entry {
 	/* The inode number inside btrfs. */
 	u64 ino;
+	/* The dir index for the next entry of this directory, 0 if not known yet. */
+	u64 next_index;
 	struct btrfs_root *root;
 	struct list_head list;
 };
@@ -194,8 +196,29 @@ static int rootdir_path_push(struct rootdir_path *path, struct btrfs_root *root,
 		return -ENOMEM;
 	new->root = root;
 	new->ino = ino;
+	new->next_index = 0;
 	list_add_tail(&new->list, &path->inode_list);
 	path->level++;
+	return 0;
+}
+
+/*
+ * Get the dir index for the next entry of the directory @dir.
+ *
+ * All entries of a directory are added while it is on the path, so only the
+ * first entry needs to look up the largest index in the tree, instead of
+ * btrfs_add_link() doing it for every entry.
+ */
+static int rootdir_next_dir_index(struct inode_entry *dir, u64 *index)
+{
+	int ret;
+
+	if (!dir->next_index) {
+		ret = btrfs_find_free_dir_index(dir->root, dir->ino, &dir->next_index);
+		if (ret < 0)
+			return ret;
+	}
+	*index = dir->next_index++;
 	return 0;
 }
 
@@ -1810,6 +1833,8 @@ static int ftw_add_subvol(const char *full_path, const struct stat *st,
 		error("unable to link subvolume %s: %m", base_path);
 		goto out;
 	}
+	/* The subvolume took the next free index of @parent itself. */
+	parent->next_index = 0;
 
 	ino = btrfs_root_dirid(&new_root->root_item);
 
@@ -1877,6 +1902,7 @@ static int ftw_add_inode(const char *full_path, const struct stat *st,
 	struct rootdir_subvol *rds;
 	bool have_hard_links;
 	u64 ino;
+	u64 index;
 	int ret;
 
 	/*
@@ -1994,11 +2020,18 @@ static int ftw_add_inode(const char *full_path, const struct stat *st,
 		 * boundary.
 		 */
 		if (found && found->root == root) {
+			ret = rootdir_next_dir_index(parent, &index);
+			if (ret < 0) {
+				errno = -ret;
+				error("failed to find free dir index for '%s': %m",
+				      full_path);
+				return ret;
+			}
 			ret = btrfs_add_link(g_trans, root, found->btrfs_ino,
 					     parent->ino, full_path + ftwbuf->base,
 					     strlen(full_path) - ftwbuf->base,
 					     ftype_to_btrfs_type(st->st_mode),
-					     NULL, 1, 0);
+					     &index, 1, 0);
 			if (ret < 0) {
 				errno = -ret;
 				error(
@@ -2032,11 +2065,17 @@ static int ftw_add_inode(const char *full_path, const struct stat *st,
 		return ret;
 	}
 
+	ret = rootdir_next_dir_index(parent, &index);
+	if (ret < 0) {
+		errno = -ret;
+		error("failed to find free dir index for '%s': %m", full_path);
+		return ret;
+	}
 	ret = btrfs_add_link(g_trans, root, ino, parent->ino,
 			     full_path + ftwbuf->base,
 			     strlen(full_path) - ftwbuf->base,
 			     ftype_to_btrfs_type(st->st_mode),
-			     NULL, 1, 0);
+			     &index, 1, 0);
 	if (ret < 0) {
 		errno = -ret;
 		error("failed to add link for inode %llu ('%s'): %m", ino, full_path);
