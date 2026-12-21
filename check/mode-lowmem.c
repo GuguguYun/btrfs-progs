@@ -34,6 +34,7 @@
 #include "kernel-shared/volumes.h"
 #include "kernel-shared/file-item.h"
 #include "kernel-shared/tree-checker.h"
+#include "common/extent-cache.h"
 #include "common/messages.h"
 #include "common/internal.h"
 #include "common/utils.h"
@@ -152,30 +153,110 @@ out:
 }
 
 /*
- * for a tree node or leaf, if it's shared, indeed we don't need to iterate it
- * in every fs or file tree check. Here we find its all root ids, and only check
- * it in the fs or file tree which has the smallest root id.
+ * Cache of the root which checks a shared tree block.
+ *
+ * Every root referring to a shared tree block needs to know whether it should
+ * check the block, and finding all roots of the block walks all of its
+ * backrefs.  With many snapshots of a subvolume, every snapshot repeats that
+ * walk for every block it shares, so remember the answer.
+ *
+ * The roots of a tree block only change when we modify the trees, so the
+ * cache is not used in repair mode.  To keep the memory usage low, the cache
+ * is emptied when it reaches MAX_SHARED_BLOCK_CACHE entries.
  */
-static bool need_check(struct btrfs_root *root, struct ulist *roots)
+struct shared_block_checker {
+	struct cache_extent cache;
+	/* 0 if every root should check the block */
+	u64 root;
+};
+
+#define MAX_SHARED_BLOCK_CACHE		(1U << 16)
+
+static struct cache_tree shared_block_cache;
+static u32 nr_shared_block_cache;
+
+static void free_shared_block_checker(struct cache_extent *ce)
 {
+	free(container_of(ce, struct shared_block_checker, cache));
+}
+
+static void free_shared_block_cache(void)
+{
+	cache_tree_free_extents(&shared_block_cache, free_shared_block_checker);
+	nr_shared_block_cache = 0;
+}
+
+/*
+ * Return the root which should check the tree block at @bytenr, or 0 if every
+ * root referring to it should check it.
+ */
+static int find_shared_block_checker(u64 bytenr, u64 *checker)
+{
+	struct shared_block_checker *sbc;
+	struct cache_extent *ce;
+	struct ulist *roots;
 	struct rb_node *node;
-	struct ulist_node *u;
+	int ret;
+
+	if (!opt_check_repair) {
+		ce = lookup_cache_extent(&shared_block_cache, bytenr, 1);
+		if (ce) {
+			sbc = container_of(ce, struct shared_block_checker, cache);
+			*checker = sbc->root;
+			return 0;
+		}
+	}
+
+	ret = btrfs_find_all_roots(NULL, gfs_info, bytenr, 0, &roots);
+	if (ret)
+		return ret;
 
 	/*
 	 * @roots can be empty if it belongs to tree reloc tree
 	 * In that case, we should always check the leaf, as we can't use
 	 * the tree owner to ensure some other root will check it.
 	 */
-	if (roots->nnodes == 1 || roots->nnodes == 0)
+	if (roots->nnodes == 1 || roots->nnodes == 0) {
+		*checker = 0;
+	} else {
+		node = rb_first(&roots->root);
+		*checker = rb_entry(node, struct ulist_node, rb_node)->val;
+	}
+	ulist_free(roots);
+
+	if (opt_check_repair)
+		return 0;
+
+	if (nr_shared_block_cache >= MAX_SHARED_BLOCK_CACHE)
+		free_shared_block_cache();
+	sbc = malloc(sizeof(*sbc));
+	if (!sbc)
+		return 0;
+	sbc->cache.start = bytenr;
+	sbc->cache.size = gfs_info->nodesize;
+	sbc->root = *checker;
+	if (insert_cache_extent(&shared_block_cache, &sbc->cache))
+		free(sbc);
+	else
+		nr_shared_block_cache++;
+	return 0;
+}
+
+/*
+ * for a tree node or leaf, if it's shared, indeed we don't need to iterate it
+ * in every fs or file tree check. Here we find its all root ids, and only check
+ * it in the fs or file tree which has the smallest root id.
+ */
+static bool need_check(struct btrfs_root *root, u64 checker)
+{
+	if (!checker)
 		return true;
 
-	node = rb_first(&roots->root);
-	u = rb_entry(node, struct ulist_node, rb_node);
 	/*
 	 * current root id is not smallest, we skip it and let it be checked
 	 * in the fs or file tree who hash the smallest root id.
 	 */
-	if (root->objectid != u->val)
+	if (root->objectid != checker)
 		return false;
 
 	return true;
@@ -191,11 +272,10 @@ static int update_nodes_refs(struct btrfs_root *root, u64 bytenr,
 			     struct extent_buffer *eb, struct node_refs *nrefs,
 			     u64 level, int check_all)
 {
-	struct ulist *roots;
+	u64 checker;
 	u64 refs = 0;
 	u64 flags = 0;
 	int root_level = btrfs_header_level(root->node);
-	int check;
 	int ret;
 
 	if (nrefs->bytenr[level] == bytenr)
@@ -215,14 +295,11 @@ static int update_nodes_refs(struct btrfs_root *root, u64 bytenr,
 		nrefs->checked[level] = 0;
 
 		if (refs > 1) {
-			ret = btrfs_find_all_roots(NULL, gfs_info, bytenr,
-						   0, &roots);
+			ret = find_shared_block_checker(bytenr, &checker);
 			if (ret)
 				return -EIO;
 
-			check = need_check(root, roots);
-			ulist_free(roots);
-			nrefs->need_check[level] = check;
+			nrefs->need_check[level] = need_check(root, checker);
 		} else {
 			if (!check_all) {
 				nrefs->need_check[level] = 1;
@@ -5825,6 +5902,7 @@ next:
 	}
 
 out:
+	free_shared_block_cache();
 	if (found_free_ino_cache)
 		pr_default("deprecated inode cache can be removed by 'btrfs rescue clear-ino-cache'\n");
 	return err;
@@ -5895,6 +5973,7 @@ next:
 			goto out;
 	}
 out:
+	free_shared_block_cache();
 
 	if (total_used != btrfs_super_bytes_used(gfs_info->super_copy)) {
 		fprintf(stderr,
