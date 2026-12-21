@@ -91,9 +91,14 @@ out:
 	return ret;
 }
 
-/* Check the dir_item/index conflicts before insert */
-int btrfs_check_dir_conflict(struct btrfs_root *root, const char *name,
-			     int namelen, u64 dir, u64 index)
+/*
+ * Check the dir_item/index conflicts before insert.
+ *
+ * If @dir_flags is not NULL, the inode flags of @dir are returned there, read
+ * from the same lookup that checks @dir is a directory.
+ */
+static int check_dir_conflict(struct btrfs_root *root, const char *name,
+			      int namelen, u64 dir, u64 index, u64 *dir_flags)
 {
 	struct btrfs_path *path;
 	struct btrfs_key key;
@@ -124,6 +129,8 @@ int btrfs_check_dir_conflict(struct btrfs_root *root, const char *name,
 		ret = -ENOTDIR;
 		goto out;
 	}
+	if (dir_flags)
+		*dir_flags = btrfs_inode_flags(path->nodes[0], inode_item);
 	btrfs_release_path(path);
 
 	/* Name conflicting? */
@@ -158,41 +165,16 @@ out:
 	return ret;
 }
 
-/* Similar to btrfs_inherit_iflags(), but different interfaces. */
-static int inherit_inode_flags(struct btrfs_trans_handle *trans,
-			       struct btrfs_root *root, u64 ino, u64 parent_ino)
+int btrfs_check_dir_conflict(struct btrfs_root *root, const char *name,
+			     int namelen, u64 dir, u64 index)
 {
-	BTRFS_PATH_AUTO_RELEASE(path);
-	struct btrfs_key key;
-	struct btrfs_inode_item *iitem;
-	u64 parent_inode_flags;
-	u64 child_inode_flags;
-	int ret;
+	return check_dir_conflict(root, name, namelen, dir, index, NULL);
+}
 
-	key.objectid = parent_ino;
-	key.type = BTRFS_INODE_ITEM_KEY;
-	key.offset = 0;
-
-	ret = btrfs_search_slot(NULL, root, &key, &path, 0, 0);
-	if (ret > 0)
-		ret = -ENOENT;
-	if (ret < 0)
-		return ret;
-
-	iitem = btrfs_item_ptr(path.nodes[0], path.slots[0], struct btrfs_inode_item);
-	parent_inode_flags = btrfs_inode_flags(path.nodes[0], iitem);
-	btrfs_release_path(&path);
-
-	key.objectid = ino;
-
-	ret = btrfs_search_slot(trans, root, &key, &path, 0, 1);
-	if (ret > 0)
-		ret = -ENOENT;
-	if (ret < 0)
-		return ret;
-	iitem = btrfs_item_ptr(path.nodes[0], path.slots[0], struct btrfs_inode_item);
-	child_inode_flags = btrfs_inode_flags(path.nodes[0], iitem);
-
+/* Similar to btrfs_inherit_iflags(), but different interfaces. */
+static u64 inherit_inode_flags(u64 parent_inode_flags, u64 child_inode_flags,
+			       u32 child_mode)
+{
 	if (parent_inode_flags & BTRFS_INODE_NOCOMPRESS) {
 		child_inode_flags &= ~BTRFS_INODE_COMPRESS;
 		child_inode_flags |= BTRFS_INODE_NOCOMPRESS;
@@ -202,11 +184,10 @@ static int inherit_inode_flags(struct btrfs_trans_handle *trans,
 	}
 	if (parent_inode_flags & BTRFS_INODE_NODATACOW) {
 		child_inode_flags |= BTRFS_INODE_NODATACOW;
-		if (S_ISREG(btrfs_inode_mode(path.nodes[0], iitem)))
+		if (S_ISREG(child_mode))
 			child_inode_flags |= BTRFS_INODE_NODATASUM;
 	}
-	btrfs_set_inode_flags(path.nodes[0], iitem, child_inode_flags);
-	return ret;
+	return child_inode_flags;
 }
 
 /*
@@ -225,6 +206,7 @@ int btrfs_add_link(struct btrfs_trans_handle *trans, struct btrfs_root *root,
 	struct btrfs_inode_item *inode_item;
 	u32 nlink;
 	u64 inode_size;
+	u64 parent_inode_flags = 0;
 	u64 ret_index = 0;
 	int ret = 0;
 
@@ -240,7 +222,8 @@ int btrfs_add_link(struct btrfs_trans_handle *trans, struct btrfs_root *root,
 			goto out;
 	}
 
-	ret = btrfs_check_dir_conflict(root, name, namelen, parent_ino, ret_index);
+	ret = check_dir_conflict(root, name, namelen, parent_ino, ret_index,
+				 &parent_inode_flags);
 	if (ret < 0 && !(ignore_existed && ret == -EEXIST))
 		goto out;
 
@@ -269,8 +252,6 @@ int btrfs_add_link(struct btrfs_trans_handle *trans, struct btrfs_root *root,
 			nlink++;
 			btrfs_set_inode_nlink(path->nodes[0], inode_item,
 					      nlink);
-			btrfs_mark_buffer_dirty(path->nodes[0]);
-			btrfs_release_path(path);
 			/*
 			 * If this is the first nlink of the inode, meaning the
 			 * inode is newly created under the parent inode, this
@@ -278,10 +259,14 @@ int btrfs_add_link(struct btrfs_trans_handle *trans, struct btrfs_root *root,
 			 * the parent.
 			 */
 			if (nlink == 1) {
-				ret = inherit_inode_flags(trans, root, ino, parent_ino);
-				if (ret < 0)
-					goto out;
+				u64 flags = btrfs_inode_flags(path->nodes[0], inode_item);
+				u32 mode = btrfs_inode_mode(path->nodes[0], inode_item);
+
+				flags = inherit_inode_flags(parent_inode_flags, flags, mode);
+				btrfs_set_inode_flags(path->nodes[0], inode_item, flags);
 			}
+			btrfs_mark_buffer_dirty(path->nodes[0]);
+			btrfs_release_path(path);
 		}
 	}
 
