@@ -501,6 +501,49 @@ static int device_record_compare(const struct rb_node *node1, const struct rb_no
 		return 0;
 }
 
+struct inode_backref_key {
+	u64 dir;
+	const char *name;
+	int namelen;
+};
+
+static int compare_inode_backref_key(const struct rb_node *node, const void *data)
+{
+	const struct inode_backref *back = rb_entry(node, struct inode_backref, node);
+	const struct inode_backref_key *key = data;
+
+	if (back->dir > key->dir)
+		return 1;
+	if (back->dir < key->dir)
+		return -1;
+	if (back->namelen > key->namelen)
+		return 1;
+	if (back->namelen < key->namelen)
+		return -1;
+	return memcmp(back->name, key->name, key->namelen);
+}
+
+static int compare_inode_backref(const struct rb_node *node1, const struct rb_node *node2)
+{
+	const struct inode_backref *back = rb_entry(node2, struct inode_backref, node);
+	const struct inode_backref_key key = {
+		.dir = back->dir,
+		.name = back->name,
+		.namelen = back->namelen,
+	};
+
+	return compare_inode_backref_key(node1, &key);
+}
+
+static void free_inode_backref(struct inode_record *rec,
+			       struct inode_backref *backref)
+{
+	list_del(&backref->list);
+	if (!RB_EMPTY_NODE(&backref->node))
+		rb_erase(&backref->node, &rec->backref_tree);
+	free(backref);
+}
+
 static struct inode_record *clone_inode_rec(struct inode_record *orig_rec)
 {
 	struct inode_record *rec;
@@ -521,6 +564,7 @@ static struct inode_record *clone_inode_rec(struct inode_record *orig_rec)
 	memcpy(rec, orig_rec, sizeof(*rec));
 	rec->refs = 1;
 	INIT_LIST_HEAD(&rec->backrefs);
+	rec->backref_tree = RB_ROOT;
 	INIT_LIST_HEAD(&rec->mismatch_dir_hash);
 	INIT_LIST_HEAD(&rec->unaligned_extent_recs);
 	rec->holes = RB_ROOT;
@@ -534,6 +578,10 @@ static struct inode_record *clone_inode_rec(struct inode_record *orig_rec)
 		}
 		memcpy(backref, orig, size);
 		list_add_tail(&backref->list, &rec->backrefs);
+		RB_CLEAR_NODE(&backref->node);
+		if (!RB_EMPTY_NODE(&orig->node))
+			rb_insert(&rec->backref_tree, &backref->node,
+				  compare_inode_backref);
 	}
 	list_for_each_entry(hash_record, &orig_rec->mismatch_dir_hash, list) {
 		size = sizeof(*hash_record) + hash_record->namelen;
@@ -771,6 +819,7 @@ static struct inode_record *get_inode_rec(struct cache_tree *inode_cache,
 		rec->extent_start = (u64)-1;
 		rec->refs = 1;
 		INIT_LIST_HEAD(&rec->backrefs);
+		rec->backref_tree = RB_ROOT;
 		INIT_LIST_HEAD(&rec->mismatch_dir_hash);
 		INIT_LIST_HEAD(&rec->unaligned_extent_recs);
 		rec->holes = RB_ROOT;
@@ -857,10 +906,8 @@ static void maybe_free_inode_rec(struct cache_tree *inode_cache,
 			if (backref->filetype != filetype)
 				backref->errors |= REF_ERR_FILETYPE_UNMATCH;
 			if (!backref->errors && backref->found_inode_ref &&
-			    rec->nlink == rec->found_link) {
-				list_del(&backref->list);
-				free(backref);
-			}
+			    rec->nlink == rec->found_link)
+				free_inode_backref(rec, backref);
 		}
 	}
 
@@ -972,15 +1019,19 @@ static struct inode_backref *get_inode_backref(struct inode_record *rec,
 						int namelen, u64 dir)
 {
 	struct inode_backref *backref;
+	struct rb_node *node;
+	const struct inode_backref_key key = {
+		.dir = dir,
+		.name = name,
+		.namelen = namelen,
+	};
 
-	list_for_each_entry(backref, &rec->backrefs, list) {
-		if (rec->ino == BTRFS_MULTIPLE_OBJECTIDS)
-			break;
-		if (backref->dir != dir || backref->namelen != namelen)
-			continue;
-		if (memcmp(name, backref->name, namelen))
-			continue;
-		return backref;
+	/* Backrefs of BTRFS_MULTIPLE_OBJECTIDS are never looked up by name */
+	if (rec->ino != BTRFS_MULTIPLE_OBJECTIDS) {
+		node = rb_search(&rec->backref_tree, &key,
+				 compare_inode_backref_key, NULL);
+		if (node)
+			return rb_entry(node, struct inode_backref, node);
 	}
 
 	backref = malloc(sizeof(*backref) + namelen + 1);
@@ -992,6 +1043,10 @@ static struct inode_backref *get_inode_backref(struct inode_record *rec,
 	memcpy(backref->name, name, namelen);
 	backref->name[namelen] = '\0';
 	list_add_tail(&backref->list, &rec->backrefs);
+	RB_CLEAR_NODE(&backref->node);
+	if (rec->ino != BTRFS_MULTIPLE_OBJECTIDS)
+		rb_insert(&rec->backref_tree, &backref->node,
+			  compare_inode_backref);
 	return backref;
 }
 
@@ -2434,8 +2489,7 @@ static int repair_inode_backrefs(struct btrfs_root *root,
 			if (ret)
 				break;
 			repaired++;
-			list_del(&backref->list);
-			free(backref);
+			free_inode_backref(rec, backref);
 			continue;
 		}
 		if (delete &&
@@ -2446,8 +2500,7 @@ static int repair_inode_backrefs(struct btrfs_root *root,
 			if (ret)
 				break;
 			repaired++;
-			list_del(&backref->list);
-			free(backref);
+			free_inode_backref(rec, backref);
 			continue;
 		}
 
@@ -2462,8 +2515,7 @@ static int repair_inode_backrefs(struct btrfs_root *root,
 			    backref->found_dir_index) {
 				if (!backref->errors &&
 				    backref->found_inode_ref) {
-					list_del(&backref->list);
-					free(backref);
+					free_inode_backref(rec, backref);
 					continue;
 				}
 			}
@@ -2599,8 +2651,7 @@ static int reset_nlink(struct btrfs_trans_handle *trans,
 		if (!(backref->found_dir_index &&
 		      backref->found_dir_item &&
 		      backref->found_inode_ref)) {
-			list_del(&backref->list);
-			free(backref);
+			free_inode_backref(rec, backref);
 		} else {
 			rec->found_link++;
 		}

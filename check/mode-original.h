@@ -115,6 +115,7 @@ static inline struct extent_record* to_extent_record(struct list_head *entry)
 
 struct inode_backref {
 	struct list_head list;
+	struct rb_node node;
 	unsigned int found_dir_item:1;
 	unsigned int found_dir_index:1;
 	unsigned int found_inode_ref:1;
@@ -200,6 +201,8 @@ struct unaligned_extent_rec_t {
 
 struct inode_record {
 	struct list_head backrefs;
+	/* The same backrefs, indexed by (dir, name) for get_inode_backref() */
+	struct rb_root backref_tree;
 	unsigned int checked:1;
 	unsigned int merging:1;
 	unsigned int found_inode_item:1;
