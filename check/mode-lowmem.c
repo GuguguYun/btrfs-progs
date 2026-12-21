@@ -4158,6 +4158,8 @@ static int check_extent_data_backref(u64 root_id, u64 objectid, u64 offset,
 	BTRFS_PATH_AUTO_RELEASE(path);
 	struct extent_buffer *leaf;
 	struct btrfs_file_extent_item *fi;
+	u64 shared_checked = (u64)-1;
+	bool leaf_shared = false;
 	u32 found_count = 0;
 	int slot;
 	int ret = 0;
@@ -4219,11 +4221,20 @@ static int check_extent_data_backref(u64 root_id, u64 objectid, u64 offset,
 		/*
 		 * If the node belongs to a shared backref item, we should not
 		 * account the number.
+		 *
+		 * The answer only depends on the leaf, so look it up once per
+		 * leaf, not for every item.  The lookups are two extent tree
+		 * searches, and with many file extents of the inode referring
+		 * to the same extent we come here for each of them.
 		 */
-		ret = is_leaf_shared(leaf, bytenr, len);
-		if (ret < 0)
-			break;
-		if (ret > 0) {
+		if (leaf->start != shared_checked) {
+			ret = is_leaf_shared(leaf, bytenr, len);
+			if (ret < 0)
+				break;
+			leaf_shared = ret > 0;
+			shared_checked = leaf->start;
+		}
+		if (leaf_shared) {
 			slot = btrfs_header_nritems(leaf);
 			goto next;
 		}
