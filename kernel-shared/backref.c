@@ -492,17 +492,34 @@ static int __add_missing_keys(struct btrfs_fs_info *fs_info,
 	return 0;
 }
 
+/* merge @ref2 into @ref1, and free @ref2 */
+static void __merge_ref(struct __prelim_ref *ref1, struct __prelim_ref *ref2)
+{
+	struct extent_inode_elem *eie;
+
+	eie = ref1->inode_list;
+	while (eie && eie->next)
+		eie = eie->next;
+	if (eie)
+		eie->next = ref2->inode_list;
+	else
+		ref1->inode_list = ref2->inode_list;
+	ref1->count += ref2->count;
+
+	list_del(&ref2->list);
+	kfree(ref2);
+}
+
 /*
- * merge two lists of backrefs and adjust counts accordingly
+ * merge backrefs with identical keys, if key is set, and adjust counts
+ * accordingly
  *
- * mode = 1: merge identical keys, if key is set
- *    FIXME: if we add more keys in __add_prelim_ref, we can merge more here.
- *           additionally, we could even add a key range for the blocks we
- *           looked into to merge even more (-> replace unresolved refs by those
- *           having a parent).
- * mode = 2: merge identical parents
+ * FIXME: if we add more keys in __add_prelim_ref, we can merge more here.
+ *        additionally, we could even add a key range for the blocks we
+ *        looked into to merge even more (-> replace unresolved refs by those
+ *        having a parent).
  */
-static void __merge_refs(struct pref_state *prefstate, int mode)
+static void __merge_refs(struct pref_state *prefstate)
 {
 	struct list_head *head = &prefstate->pending;
 	struct list_head *pos1;
@@ -517,38 +534,57 @@ static void __merge_refs(struct pref_state *prefstate, int mode)
 		for (pos2 = pos1->next, n2 = pos2->next; pos2 != head;
 		     pos2 = n2, n2 = pos2->next) {
 			struct __prelim_ref *ref2;
-			struct extent_inode_elem *eie;
 
 			ref2 = list_entry(pos2, struct __prelim_ref, list);
 
-			if (mode == 1) {
-				if (!ref_for_same_block(ref1, ref2))
-					continue;
-			} else {
-				/*
-				 * Parent == 0 means that the ref is tree block
-				 * backref or its parent is unresolved.
-				 */
-				if (!ref1->parent || !ref2->parent)
-					continue;
-				if (ref1->parent != ref2->parent)
-					continue;
-			}
+			if (!ref_for_same_block(ref1, ref2))
+				continue;
 
-			eie = ref1->inode_list;
-			while (eie && eie->next)
-				eie = eie->next;
-			if (eie)
-				eie->next = ref2->inode_list;
-			else
-				ref1->inode_list = ref2->inode_list;
-			ref1->count += ref2->count;
-
-			list_del(&ref2->list);
-			kfree(ref2);
+			__merge_ref(ref1, ref2);
 		}
 
 	}
+}
+
+/*
+ * merge backrefs with identical parents, and adjust counts accordingly
+ *
+ * A tree block can have a ref from each of many snapshots, so instead of
+ * comparing all pairs of refs, look the parent up in a ulist to find the
+ * first ref with the same parent, and merge into that one.
+ */
+static int __merge_refs_by_parent(struct pref_state *prefstate)
+{
+	struct __prelim_ref *ref;
+	struct __prelim_ref *next;
+	struct __prelim_ref *first;
+	struct ulist *parents;
+	int ret = 0;
+
+	parents = ulist_alloc(GFP_NOFS);
+	if (!parents)
+		return -ENOMEM;
+
+	list_for_each_entry_safe(ref, next, &prefstate->pending, list) {
+		/*
+		 * Parent == 0 means that the ref is tree block backref or its
+		 * parent is unresolved.
+		 */
+		if (!ref->parent)
+			continue;
+
+		first = NULL;
+		ret = ulist_add_merge_ptr(parents, ref->parent, ref,
+					  (void **)&first, GFP_NOFS);
+		if (ret < 0)
+			break;
+		ret = 0;
+		if (first)
+			__merge_ref(first, ref);
+	}
+
+	ulist_free(parents);
+	return ret;
 }
 
 /*
@@ -811,14 +847,16 @@ static int find_parent_nodes(struct btrfs_trans_handle *trans,
 	if (ret)
 		goto out;
 
-	__merge_refs(&prefstate, 1);
+	__merge_refs(&prefstate);
 
 	ret = __resolve_indirect_refs(fs_info, &prefstate, path, time_seq,
 				      extent_item_pos, total_refs);
 	if (ret)
 		goto out;
 
-	__merge_refs(&prefstate, 2);
+	ret = __merge_refs_by_parent(&prefstate);
+	if (ret)
+		goto out;
 
 	BUG_ON(!list_empty(&prefstate.pending_missing_keys));
 	BUG_ON(!list_empty(&prefstate.pending_indirect_refs));
