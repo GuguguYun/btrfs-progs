@@ -176,10 +176,10 @@ static u64 inherit_inode_flags(u64 parent_inode_flags, u64 child_inode_flags,
 			       u32 child_mode)
 {
 	if (parent_inode_flags & BTRFS_INODE_NOCOMPRESS) {
-		child_inode_flags &= ~BTRFS_INODE_COMPRESS;
+		child_inode_flags &= ~(u64)BTRFS_INODE_COMPRESS;
 		child_inode_flags |= BTRFS_INODE_NOCOMPRESS;
 	} else if (parent_inode_flags & BTRFS_INODE_COMPRESS) {
-		child_inode_flags &= ~BTRFS_INODE_NOCOMPRESS;
+		child_inode_flags &= ~(u64)BTRFS_INODE_NOCOMPRESS;
 		child_inode_flags |= BTRFS_INODE_COMPRESS;
 	}
 	if (parent_inode_flags & BTRFS_INODE_NODATACOW) {
