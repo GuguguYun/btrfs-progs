@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <uuid/uuid.h>
 #include "kernel-lib/sizes.h"
 #include "kernel-shared/uapi/btrfs.h"
 #include "common/utils.h"
@@ -45,12 +46,12 @@
 
 
 /*
- * Parent and ctransid of a clone source, looked up on first use. Clone sources
- * are read-only so the values don't change while sending.
+ * Parent and ctransid of a clone source, kept after the first successful
+ * lookup. Clone sources are read-only so the values don't change while sending.
  */
 struct clone_source_info {
 	bool looked_up;
-	/* Root id of the parent subvolume, 0 if there's none or lookup failed */
+	/* Root id of the parent subvolume, 0 if there's none or not looked up */
 	u64 parent_root_id;
 	u64 ctransid;
 };
@@ -111,23 +112,31 @@ static void lookup_clone_source(struct btrfs_send *sctx, u64 index)
 
 	if (info->looked_up)
 		return;
-	info->looked_up = true;
 
 	si = subvol_uuid_search(sctx->mnt_fd, sctx->clone_sources[index], NULL,
 				0, NULL, subvol_search_by_root_id);
 	if (IS_ERR_OR_NULL(si))
 		return;
-	info->ctransid = si->ctransid;
+
+	/* Not a snapshot, there's no parent to match */
+	if (uuid_is_null(si->parent_uuid)) {
+		info->looked_up = true;
+		goto out;
+	}
 
 	parent = subvol_uuid_search(sctx->mnt_fd, 0, si->parent_uuid, 0, NULL,
 				    subvol_search_by_uuid);
-	free(si->path);
-	free(si);
 	if (IS_ERR_OR_NULL(parent))
-		return;
+		goto out;
+
 	info->parent_root_id = parent->root_id;
+	info->ctransid = si->ctransid;
+	info->looked_up = true;
 	free(parent->path);
 	free(parent);
+out:
+	free(si->path);
+	free(si);
 }
 
 static int find_good_parent(struct btrfs_send *sctx, u64 root_id, u64 *found)
