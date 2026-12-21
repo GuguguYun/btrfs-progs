@@ -4215,9 +4215,13 @@ static int check_extent_data_backref(u64 root_id, u64 objectid, u64 offset,
 		leaf = path.nodes[0];
 		slot = path.slots[0];
 
-		if (slot >= btrfs_header_nritems(leaf) ||
-		    btrfs_header_owner(leaf) != root_id)
+		if (slot >= btrfs_header_nritems(leaf))
 			goto next;
+		/* Items in a leaf of another root are not accounted, skip it */
+		if (btrfs_header_owner(leaf) != root_id) {
+			path.slots[0] = btrfs_header_nritems(leaf) - 1;
+			goto next;
+		}
 		/*
 		 * If the node belongs to a shared backref item, we should not
 		 * account the number.
@@ -4235,7 +4239,7 @@ static int check_extent_data_backref(u64 root_id, u64 objectid, u64 offset,
 			shared_checked = leaf->start;
 		}
 		if (leaf_shared) {
-			slot = btrfs_header_nritems(leaf);
+			path.slots[0] = btrfs_header_nritems(leaf) - 1;
 			goto next;
 		}
 
