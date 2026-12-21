@@ -884,8 +884,22 @@ static bool can_free_inode_rec(struct inode_record *rec)
 	return false;
 }
 
-static void maybe_free_inode_rec(struct cache_tree *inode_cache,
-				 struct inode_record *rec)
+static void maybe_free_inode_backref(struct inode_record *rec,
+				     struct inode_backref *backref, u8 filetype)
+{
+	if (backref->found_dir_item && backref->found_dir_index) {
+		if (backref->filetype != filetype)
+			backref->errors |= REF_ERR_FILETYPE_UNMATCH;
+		if (!backref->errors && backref->found_inode_ref &&
+		    rec->nlink == rec->found_link)
+			free_inode_backref(rec, backref);
+	}
+}
+
+/* If @changed is set, only that backref is checked, see add_inode_backref(). */
+static void __maybe_free_inode_rec(struct cache_tree *inode_cache,
+				   struct inode_record *rec,
+				   struct inode_backref *changed)
 {
 	struct cache_extent *cache;
 	struct inode_backref *tmp, *backref;
@@ -901,14 +915,11 @@ static void maybe_free_inode_rec(struct cache_tree *inode_cache,
 		rec->errors |= I_ERR_BAD_FILE_EXTENT;
 
 	filetype = imode_to_type(rec->imode);
-	list_for_each_entry_safe(backref, tmp, &rec->backrefs, list) {
-		if (backref->found_dir_item && backref->found_dir_index) {
-			if (backref->filetype != filetype)
-				backref->errors |= REF_ERR_FILETYPE_UNMATCH;
-			if (!backref->errors && backref->found_inode_ref &&
-			    rec->nlink == rec->found_link)
-				free_inode_backref(rec, backref);
-		}
+	if (changed) {
+		maybe_free_inode_backref(rec, changed, filetype);
+	} else {
+		list_for_each_entry_safe(backref, tmp, &rec->backrefs, list)
+			maybe_free_inode_backref(rec, backref, filetype);
 	}
 
 	if (!rec->checked || rec->merging)
@@ -950,6 +961,12 @@ static void maybe_free_inode_rec(struct cache_tree *inode_cache,
 		free(node);
 		free_inode_rec(rec);
 	}
+}
+
+static void maybe_free_inode_rec(struct cache_tree *inode_cache,
+				 struct inode_record *rec)
+{
+	__maybe_free_inode_rec(inode_cache, rec, NULL);
 }
 
 static int check_orphan_item(struct btrfs_root *root, u64 ino)
@@ -1107,7 +1124,19 @@ static int add_inode_backref(struct cache_tree *inode_cache,
 		return -EUCLEAN;
 	}
 
-	maybe_free_inode_rec(inode_cache, rec);
+	/*
+	 * Only this backref has changed.  The other ones were checked after
+	 * their last change, and after any change of the inode item or of the
+	 * link count, so they need no new check.  Except when this dir item
+	 * made the link count match, which can make all of them ready to be
+	 * freed, and in repair mode, where check_inode_recs() changes records
+	 * that later walks can still get from shared nodes.
+	 */
+	if (opt_check_repair ||
+	    (itemtype == BTRFS_DIR_ITEM_KEY && rec->found_link == rec->nlink))
+		maybe_free_inode_rec(inode_cache, rec);
+	else
+		__maybe_free_inode_rec(inode_cache, rec, backref);
 	return 0;
 }
 
