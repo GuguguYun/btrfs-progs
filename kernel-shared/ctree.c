@@ -739,6 +739,8 @@ static int noinline check_block(struct btrfs_fs_info *fs_info,
 {
 	enum btrfs_tree_block_status ret;
 
+	/* EXPERIMENT ONLY: measure the cost of the per-search tree check. */
+	return 0;
 	if (path->skip_check_block)
 		return 0;
 	if (level == 0)
