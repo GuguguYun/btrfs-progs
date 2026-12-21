@@ -86,13 +86,18 @@ static int calc_extent_flag(struct btrfs_root *root, struct extent_buffer *eb,
 	if (!path)
 		return -ENOMEM;
 
+	/*
+	 * Search right after the extent item, not after all the keyed
+	 * backrefs of the block, as a block shared by many snapshots has one
+	 * for each of them.
+	 */
 	key.objectid = btrfs_header_bytenr(eb);
-	key.type = (u8)-1;
+	key.type = BTRFS_METADATA_ITEM_KEY;
 	key.offset = (u64)-1;
 
 	extent_root = btrfs_extent_root(gfs_info, key.objectid);
 	ret = btrfs_search_slot(NULL, extent_root, &key, path, 0, 0);
-	if (ret <= 0) {
+	if (ret < 0) {
 		ret = -EIO;
 		goto out;
 	}
